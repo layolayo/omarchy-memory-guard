@@ -376,6 +376,18 @@ class GuardSecurityTests(unittest.TestCase):
         # Must verify exe fallback
         self.assertIn('readlink -f "/proc/$PID/exe"', self.content)
 
+    def test_restart_scoped_to_selected_process_tree(self):
+        # Restart must only terminate the selected process tree, never unrelated sessions in ACTIVE_GROUP_PIDS
+        self.assertIn("collect_process_tree_pids()", self.content)
+        self.assertIn("count_independent_sessions()", self.content)
+        self.assertNotIn("Restart Entire App", self.content)
+        m = re.search(r'\*"Restart"\*\)(.*?);;\s*\*"Inspect"\*\)', self.content, re.S)
+        self.assertIsNotNone(m, "Restart case block must exist")
+        restart_block = m.group(1)
+        self.assertIn("collect_process_tree_pids", restart_block)
+        self.assertIn('kill -9 "${RESTART_TREE_PIDS[@]}"', restart_block)
+        self.assertNotIn("ACTIVE_GROUP_PIDS", restart_block)
+
     def test_sandbox_confinement_guards(self):
         # Must inspect namespaces, root, flatpak, and cgroups to detect confined processes
         self.assertIn("is_confined_or_sandboxed", self.content)

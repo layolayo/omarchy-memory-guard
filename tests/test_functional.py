@@ -223,6 +223,55 @@ class RestartSecurityFunctionalTests(unittest.TestCase):
             res = subprocess.run(["bash", "-c", bash_cmd], capture_output=True, text=True, check=True)
             self.assertEqual(res.stdout.strip(), "0", f"{exe} with benign args should be allowed")
 
+    def test_collect_process_tree_excludes_independent_sibling_sessions(self):
+        guard_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "scripts",
+            "omaram-guard.sh",
+        )
+        with open(guard_path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+
+        import re
+        m1 = re.search(r"collect_process_tree_pids\(\)\s*\{.*?\n\}", src, re.S)
+        m2 = re.search(r"count_independent_sessions\(\)\s*\{.*?\n\}", src, re.S)
+        self.assertIsNotNone(m1, "collect_process_tree_pids function must exist")
+        self.assertIsNotNone(m2, "count_independent_sessions function must exist")
+
+        script = f"""
+{m1.group(0)}
+{m2.group(0)}
+# Spawn two independent session trees (each with a child sleep process)
+bash -c 'sleep 30 & wait' &
+S1=$!
+bash -c 'sleep 30 & wait' &
+S2=$!
+sleep 0.25
+C1=$(pgrep -P "$S1" | head -1)
+C2=$(pgrep -P "$S2" | head -1)
+SESS_COUNT=$(count_independent_sessions "$S1" "$C1" "$S2" "$C2")
+mapfile -t TREE1 < <(collect_process_tree_pids "$S1")
+kill -9 "$S1" "$C1" "$S2" "$C2" 2>/dev/null || true
+echo "SESS_COUNT=$SESS_COUNT"
+echo "S1=$S1 C1=$C1 S2=$S2 C2=$C2"
+echo "TREE1=${{TREE1[*]}}"
+"""
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+        out = dict(line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line)
+        self.assertEqual(out["SESS_COUNT"], "2", "Must detect 2 independent sibling sessions")
+        # Parse S1/C1/S2/C2 cleanly
+        kv = {}
+        for line in res.stdout.strip().splitlines():
+            if line.startswith("S1="):
+                for tok in line.split():
+                    k, v = tok.split("=")
+                    kv[k] = v
+        tree1 = set(out["TREE1"].split())
+        self.assertIn(kv["S1"], tree1, "Selected session root must be in restart tree")
+        self.assertIn(kv["C1"], tree1, "Selected session child must be in restart tree")
+        self.assertNotIn(kv["S2"], tree1, "Independent sibling session root must NOT be in restart tree")
+        self.assertNotIn(kv["C2"], tree1, "Independent sibling session child must NOT be in restart tree")
+
 
 class ProcessTableParsingTests(unittest.TestCase):
     def test_awk_filtering_and_state_tagging(self):

@@ -140,6 +140,48 @@ is_confined_or_sandboxed() {
     return 1
 }
 
+# Recursively collect a single selected process tree (root PID + all same-user descendants).
+# Used by Restart so independent sessions grouped in App View are never terminated without relaunch.
+collect_process_tree_pids() {
+    local root_pid="$1"
+    [[ "$root_pid" =~ ^[0-9]+$ ]] || return 0
+    local -a queue=("$root_pid")
+    local -A seen=()
+    local cur child child_uid
+    while (( ${#queue[@]} > 0 )); do
+        cur="${queue[0]}"
+        queue=("${queue[@]:1}")
+        [[ -n "${seen[$cur]:-}" ]] && continue
+        [[ -d "/proc/$cur" ]] || continue
+        child_uid=$(stat -c '%u' "/proc/$cur" 2>/dev/null || true)
+        [[ "$child_uid" == "$UID" ]] || continue
+        [[ "$cur" -le 1 || "$cur" -eq "$$" || "$cur" -eq "$PPID" ]] && continue
+        seen[$cur]=1
+        printf '%s\n' "$cur"
+        while IFS= read -r child; do
+            [[ "$child" =~ ^[0-9]+$ ]] && [[ -z "${seen[$child]:-}" ]] && queue+=("$child")
+        done < <(pgrep -P "$cur" 2>/dev/null || true)
+    done
+}
+
+# Count how many independent process-tree roots exist in a list of PIDs.
+count_independent_sessions() {
+    local -A member_set=()
+    local p ppid count=0
+    for p in "$@"; do
+        [[ "$p" =~ ^[0-9]+$ ]] && member_set[$p]=1
+    done
+    for p in "$@"; do
+        [[ "$p" =~ ^[0-9]+$ && -r "/proc/$p/status" ]] || continue
+        ppid=$(awk '/^PPid:/ {print $2}' "/proc/$p/status" 2>/dev/null || echo "0")
+        if [[ -z "${member_set[$ppid]:-}" ]]; then
+            count=$(( count + 1 ))
+        fi
+    done
+    [ "$count" -eq 0 ] && count=1
+    printf '%s\n' "$count"
+}
+
 # Watch for floating mode changes in background so the navigation hint updates live when super+t is pressed
 FLOAT_CHANGED_FLAG=$(mktemp -t omaram-float-XXXXXX 2>/dev/null || echo "/tmp/omaram-float-$$.flag")
 HYPR_EVENT_FLAG=$(mktemp -t omaram-event-XXXXXX 2>/dev/null || echo "/tmp/omaram-event-$$.flag")
@@ -914,10 +956,17 @@ while true; do
         TOGGLE_ACTION="⏸️ Pause (SIGSTOP)"
     fi
 
+    INDEPENDENT_SESSIONS=$(count_independent_sessions "${ACTIVE_GROUP_PIDS[@]}")
+
     if [ "$GROUP_COUNT" -gt 1 ]; then
+        if [ "$INDEPENDENT_SESSIONS" -gt 1 ]; then
+            RESTART_LABEL="🔄 Restart Selected Process Tree (PID $PID)"
+        else
+            RESTART_LABEL="🔄 Restart Process Tree (PID $PID)"
+        fi
         ACTION_ITEMS=(
             "💀 Kill Entire App ($GROUP_COUNT procs)"
-            "🔄 Restart Entire App"
+            "$RESTART_LABEL"
             "$NAP_ACTION"
             "$TOGGLE_ACTION"
             "🔍 Inspect Child Tabs ($GROUP_COUNT procs)"
@@ -958,8 +1007,14 @@ while true; do
             break
             ;;
         *"Restart"*)
+            # Limit restart strictly to the single selected process tree ($PID + its descendants).
+            # Never terminate unrelated independent sessions grouped together in App View.
+            mapfile -t RESTART_TREE_PIDS < <(collect_process_tree_pids "$PID")
+            if (( ${#RESTART_TREE_PIDS[@]} == 0 )); then
+                RESTART_TREE_PIDS=("$PID")
+            fi
             if [[ -f "$AI_DIAG_REGISTRY" ]]; then
-                sed -i -E "/^($PID|$(IFS='|'; echo "${ACTIVE_GROUP_PIDS[*]}"))$/d" "$AI_DIAG_REGISTRY" 2>/dev/null || true
+                sed -i -E "/^($(IFS='|'; echo "${RESTART_TREE_PIDS[*]}"))$/d" "$AI_DIAG_REGISTRY" 2>/dev/null || true
             fi
             [ -x "$NAP_SCRIPT" ] && "$NAP_SCRIPT" remove "$PID" 2>/dev/null || true
             # Security verification: Preserve sandbox boundaries and prevent sandbox escape.
@@ -971,11 +1026,10 @@ while true; do
                 fi
 
                 if [[ -n "$flatpak_app_id" && "$flatpak_app_id" =~ ^[a-zA-Z0-9._-]+$ ]] && command -v flatpak >/dev/null 2>&1; then
-                    mapfile -t CHILD_PIDS < <(pgrep -P "$PID" 2>/dev/null || true)
-                    kill -9 "$PID" "${CHILD_PIDS[@]}" "${ACTIVE_GROUP_PIDS[@]}" 2>/dev/null || true
+                    kill -9 "${RESTART_TREE_PIDS[@]}" 2>/dev/null || true
                     sleep 0.5
                     (cd "$HOME" && flatpak run "$flatpak_app_id" </dev/null >/dev/null 2>&1 & disown)
-                    show_feedback "46" "🔄 Restarted $NAME" "Via Flatpak sandbox launcher"
+                    show_feedback "46" "🔄 Restarted $NAME (PID $PID)" "Via Flatpak sandbox launcher (selected tree only)"
                     break
                 else
                     # For all other confined processes (containers, namespaces, bwrap, custom sandboxes),
@@ -1024,11 +1078,14 @@ while true; do
                 continue
             fi
 
-            mapfile -t CHILD_PIDS < <(pgrep -P "$PID" 2>/dev/null || true)
-            kill -9 "$PID" "${CHILD_PIDS[@]}" "${ACTIVE_GROUP_PIDS[@]}" 2>/dev/null || true
+            kill -9 "${RESTART_TREE_PIDS[@]}" 2>/dev/null || true
             sleep 0.5
             (cd "$CWD" && "${CMD_ARGS[@]}" </dev/null >/dev/null 2>&1 & disown)
-            show_feedback "46" "🔄 Restarted $NAME cleanly" "Fresh instance launched" 1.5
+            if [ "${INDEPENDENT_SESSIONS:-1}" -gt 1 ]; then
+                show_feedback "46" "🔄 Restarted $NAME (PID $PID)" "Selected tree relaunched; other sessions untouched" 1.5
+            else
+                show_feedback "46" "🔄 Restarted $NAME cleanly" "Fresh instance launched" 1.5
+            fi
             break
             ;;
         *"Inspect"*)
